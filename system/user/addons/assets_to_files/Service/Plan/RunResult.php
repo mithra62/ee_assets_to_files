@@ -17,6 +17,17 @@ class RunResult
     /** @var bool */
     public $dryRun;
 
+    /**
+     * Per-save work the run skipped to get through the batch, each of which
+     * needs one equivalent action afterwards. See Reporter::followUps().
+     *
+     * @var string[] Extension classes suspended during entry writes
+     */
+    public $suspendedExtensions = [];
+
+    /** @var bool Whether entry revision writing was suppressed */
+    public $versioningSuppressed = false;
+
     public function __construct(bool $dryRun)
     {
         $this->dryRun = $dryRun;

@@ -88,6 +88,29 @@ size in bytes is irrelevant; only the number of referenced files matters.
 For very large sites, run field by field (`--field=...`); the command is
 safe to re-run at any time and resumes where it left off.
 
+Entry values are written through `ChannelEntry` models to keep EE's file
+usage bookkeeping correct, which means every normal per-save side effect
+fires once per migrated entry. Three of those dominate the runtime on a
+large field, so the command switches them off for the duration of the write
+batch and restores them afterwards:
+
+- **Entry revisions.** Writing a revision per save is the most expensive
+  part of the save, and it evicts real editor revisions (`max_revisions`
+  is usually 3, and an entry in several migrated fields is saved once per
+  field). Suppressed — see the revisions caveat below.
+- **Cache-breaking extensions**, e.g. BoldMinded Speedy.
+- **Search indexers**, e.g. Pro Search, which deletes and fully
+  re-tokenises each entry on every save.
+
+Extension suspension is purely in-memory — `exp_extensions` is never
+touched, so nothing is disabled outside the running process. Whatever was
+suspended is listed under **Follow-up** at the end of the run, together
+with the one-off command or CP action that makes up for it.
+
+The write phase reports its own throughput (`wrote N entries in X.Xs`), so
+you can measure the effect of any of this on your own data rather than
+taking the above on trust.
+
 ## What it does, per field
 
 1. Reads `exp_assets_selections` (the authoritative entry↔file link),
@@ -122,8 +145,16 @@ Re-running is always safe:
   cleaning rules (illegal characters etc.), EE physically renames the
   file on disk. The report lists every rename (`FILE_RENAMED_ON_SYNC`).
   Run `--dry-run --audit` first to see predicted renames.
-- **Entry revisions**: on channels with versioning enabled, every
-  migrated entry gains one revision (standard EE behavior on save).
+- **Entry revisions**: migrated entries do **not** gain a revision, even on
+  channels with versioning enabled. This is deliberate — the revision would
+  be written after the change (so it is useless for rollback) while pushing
+  a real editor revision out of `max_revisions`. Existing history is left
+  intact. `versioning_enabled` is restored per batch; if the process is
+  hard-killed (SIGKILL, power loss) mid-batch, up to one batch of entries
+  can be left with versioning off. Re-running the migration will not repair
+  it — those entries are already migrated and get skipped — so fix it
+  directly:
+  `UPDATE exp_channel_titles SET versioning_enabled = 'y' WHERE entry_id IN (...);`
 - **Settings widening**: Assets fields allowing *multiple* upload
   directories become native fields allowing *all* directories (native
   File fields support one directory or all).

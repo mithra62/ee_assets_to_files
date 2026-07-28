@@ -56,11 +56,20 @@ class Migrator
     /** @var ExtensionSuspender */
     private $extensionSuspender;
 
+    /** @var EntryVersioningSuppressor */
+    private $versioning;
+
     /** @var MigratorOptions */
     private $options;
 
     /** @var callable|null fn(string $message, bool $newline) for live progress */
     private $progress;
+
+    /** @var string[] Extension classes actually suspended during this run */
+    private $suspendedExtensions = [];
+
+    /** @var bool Whether revision writing was suppressed for any batch */
+    private $versioningSuppressed = false;
 
     public function __construct(
         FieldDiscoveryService $discovery,
@@ -72,6 +81,7 @@ class Migrator
         CollisionDetector $collisions,
         FilesystemAuditor $auditor,
         ExtensionSuspender $extensionSuspender,
+        EntryVersioningSuppressor $versioning,
         MigratorOptions $options,
         ?callable $progress = null
     ) {
@@ -84,6 +94,7 @@ class Migrator
         $this->collisions = $collisions;
         $this->auditor = $auditor;
         $this->extensionSuspender = $extensionSuspender;
+        $this->versioning = $versioning;
         $this->options = $options;
         $this->progress = $progress;
     }
@@ -116,6 +127,11 @@ class Migrator
                 $this->executeField($plan);
             }
         }
+
+        // Per-save work this run deliberately skipped, so the caller can
+        // tell the operator which one-off actions make up for it.
+        $result->suspendedExtensions = $this->suspendedExtensions;
+        $result->versioningSuppressed = $this->versioningSuppressed;
 
         return $result;
     }
@@ -628,15 +644,22 @@ class Migrator
         $previousIgnoreStats = ee()->config->item('ignore_entry_stats');
         ee()->config->set_item('ignore_entry_stats', 'y');
 
-        // Each save below fires after_channel_entry_save, so any extension
-        // hooked to it (e.g. a page-cache breaker) runs once per entry.
-        // Suspend the ones known to be safe to skip mid-batch; restore them
-        // below regardless of outcome.
+        // Each save below fires after_channel_entry_save and
+        // after_channel_entry_update, so any extension hooked to those (page
+        // cache breakers, search indexers) runs once per entry. Suspend the
+        // ones known to be safe to skip mid-batch; restore them below
+        // regardless of outcome.
         $suspended = $this->extensionSuspender->suspend();
         $suspendedNames = $this->extensionSuspender->suspendedClassNames($suspended);
         if (!empty($suspendedNames)) {
-            $this->say('Suspending cache-breaking extensions for this batch (' . implode(', ', $suspendedNames) . ')...');
+            $this->suspendedExtensions = array_values(
+                array_unique(array_merge($this->suspendedExtensions, $suspendedNames))
+            );
+            $this->say('Suspending per-save extensions for this batch (' . implode(', ', $suspendedNames) . ')...');
         }
+
+        $startedAt = microtime(true);
+        $written = 0;
 
         try {
             foreach (array_chunk($plan->writeSet, $this->options->batchSize, true) as $chunk) {
@@ -644,32 +667,46 @@ class Migrator
                     ->filter('entry_id', 'IN', array_keys($chunk))
                     ->all();
 
-                foreach ($entries as $entry) {
-                    $entryId = (int) $entry->getId();
-                    $value = '{file:' . $chunk[$entryId] . ':url}';
+                // Writing a revision per save is the single most expensive
+                // part of the save, and it evicts real editor revisions.
+                // Turn it off for this chunk and put it back either way.
+                $reVersion = $this->versioning->findEnabled(array_keys($chunk));
+                if (!empty($reVersion)) {
+                    $this->versioningSuppressed = true;
+                }
 
-                    try {
-                        if (!$entry->hasCustomField($column)) {
-                            $plan->skippedEntries[$entryId] = Issue::FIELD_NOT_ON_CHANNEL;
-                            $plan->addIssue(Issue::warning(
-                                Issue::FIELD_NOT_ON_CHANNEL,
-                                "Entry {$entryId}: field {$plan->fieldId} is not assigned to its channel; skipped.",
+                try {
+                    foreach ($entries as $entry) {
+                        $entryId = (int) $entry->getId();
+                        $value = '{file:' . $chunk[$entryId] . ':url}';
+
+                        try {
+                            if (!$entry->hasCustomField($column)) {
+                                $plan->skippedEntries[$entryId] = Issue::FIELD_NOT_ON_CHANNEL;
+                                $plan->addIssue(Issue::warning(
+                                    Issue::FIELD_NOT_ON_CHANNEL,
+                                    "Entry {$entryId}: field {$plan->fieldId} is not assigned to its channel; skipped.",
+                                    ['entry_id' => $entryId, 'field_id' => $plan->fieldId]
+                                ));
+                                continue;
+                            }
+
+                            $this->versioning->suppress($entry);
+                            $entry->setProperty($column, $value);
+                            $entry->save();
+                            $plan->convertedCount++;
+                            $written++;
+                        } catch (\Throwable $e) {
+                            $plan->skippedEntries[$entryId] = Issue::ENTRY_WRITE_FAILED;
+                            $plan->addIssue(Issue::error(
+                                Issue::ENTRY_WRITE_FAILED,
+                                "Entry {$entryId}: save failed: {$e->getMessage()}",
                                 ['entry_id' => $entryId, 'field_id' => $plan->fieldId]
                             ));
-                            continue;
                         }
-
-                        $entry->setProperty($column, $value);
-                        $entry->save();
-                        $plan->convertedCount++;
-                    } catch (\Throwable $e) {
-                        $plan->skippedEntries[$entryId] = Issue::ENTRY_WRITE_FAILED;
-                        $plan->addIssue(Issue::error(
-                            Issue::ENTRY_WRITE_FAILED,
-                            "Entry {$entryId}: save failed: {$e->getMessage()}",
-                            ['entry_id' => $entryId, 'field_id' => $plan->fieldId]
-                        ));
                     }
+                } finally {
+                    $this->versioning->restore($reVersion);
                 }
 
                 unset($entries);
@@ -683,7 +720,27 @@ class Migrator
             $this->extensionSuspender->restore($suspended);
         }
 
+        $this->reportWriteRate($plan, $written, microtime(true) - $startedAt);
         $this->refreshStats();
+    }
+
+    /**
+     * Throughput for the field's write phase. This is the number to compare
+     * when changing what runs per save, so it is always reported.
+     */
+    private function reportWriteRate(FieldPlan $plan, int $written, float $elapsed): void
+    {
+        if ($written === 0) {
+            return;
+        }
+
+        $this->say(sprintf(
+            'Field %d: wrote %d entries in %.1fs (%.1f entries/sec).',
+            $plan->fieldId,
+            $written,
+            $elapsed,
+            $elapsed > 0 ? $written / $elapsed : $written
+        ));
     }
 
     private function refreshStats(): void
