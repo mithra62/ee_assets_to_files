@@ -555,6 +555,15 @@ class Migrator
             $this->flipFieldDefinition($plan);
             $this->writeEntryValues($plan);
             $plan->status = FieldPlan::STATUS_CONVERTED;
+        } catch (StaleFieldDefinitionException $e) {
+            // No entries were written; the definition flip stands, so a
+            // re-run of just this field picks up where this left off.
+            $plan->status = FieldPlan::STATUS_ERROR;
+            $plan->addIssue(Issue::error(
+                Issue::FIELDTYPE_STILL_ASSETS,
+                "Field {$plan->fieldId} ({$plan->fieldName}): {$e->getMessage()}",
+                ['field_id' => $plan->fieldId]
+            ));
         } catch (\Throwable $e) {
             $plan->status = FieldPlan::STATUS_ERROR;
             $plan->addIssue(Issue::error(
@@ -629,6 +638,33 @@ class Migrator
         );
 
         ee()->functions->clear_caching('all');
+        $this->forgetCachedFieldDefinitions();
+    }
+
+    /**
+     * Drop the in-process memo of channel field definitions.
+     *
+     * Channel::getAllCustomFields() and getFieldGroups() memoise into
+     * ee()->session->cache under the Channel class key. A raw-SQL flip is
+     * invisible to that memo, and clear_caching() does not touch it — it
+     * clears file and database caches only. Any ChannelEntry loaded
+     * afterwards would then still resolve this column to the *Assets*
+     * fieldtype, whose save() returns '' for a {file:N:url} value and whose
+     * post_save() deletes the entry's exp_assets_selections rows. That is
+     * silent, unrecoverable data loss, so the memo must be dropped here.
+     *
+     * Purging the Channel class key rather than the whole cache keeps this
+     * narrow; both memos that matter live under it. writeEntryValues()
+     * verifies the result before writing anything, so if a future EE version
+     * adds another layer the run stops instead of destroying data.
+     */
+    private function forgetCachedFieldDefinitions(): void
+    {
+        if (!isset(ee()->session) || !isset(ee()->session->cache)) {
+            return;
+        }
+
+        unset(ee()->session->cache['ExpressionEngine\Model\Channel\Channel']);
     }
 
     private function writeEntryValues(FieldPlan $plan): void
@@ -674,6 +710,8 @@ class Migrator
                 if (!empty($reVersion)) {
                     $this->versioningSuppressed = true;
                 }
+
+                $this->assertColumnIsNativeFile($plan, $entries, $column);
 
                 try {
                     foreach ($entries as $entry) {
@@ -722,6 +760,45 @@ class Migrator
 
         $this->reportWriteRate($plan, $written, microtime(true) - $startedAt);
         $this->refreshStats();
+    }
+
+    /**
+     * Refuse to write unless the loaded entries really resolve this column
+     * to the native File fieldtype.
+     *
+     * This is the safety net for flipFieldDefinition()'s cache purge. If the
+     * flip is not visible to the model layer, every save would route through
+     * the Assets fieldtype instead, which blanks the column and deletes the
+     * entry's selection rows without raising anything — save() succeeds, so
+     * nothing downstream can tell. Checking the resolved type first turns
+     * that silent destruction into a stopped field.
+     *
+     * Cheap enough to repeat per chunk: getType() reads an already-loaded
+     * field definition off an already-loaded entry.
+     *
+     * @param \ExpressionEngine\Service\Model\Collection $entries
+     * @throws \RuntimeException when the column is not a native File field
+     */
+    private function assertColumnIsNativeFile(FieldPlan $plan, $entries, string $column): void
+    {
+        foreach ($entries as $entry) {
+            if (!$entry->hasCustomField($column)) {
+                continue;
+            }
+
+            $type = (string) $entry->getCustomField($column)->getType();
+            if ($type === 'file') {
+                return;
+            }
+
+            throw new StaleFieldDefinitionException(sprintf(
+                "field %d still resolves to the '%s' fieldtype after the flip, not 'file'. "
+                    . 'Writing would blank the column and delete the Assets selections, so nothing was written. '
+                    . 'This means EE cached the old field definition; migrate this field in its own run.',
+                $plan->fieldId,
+                $type
+            ));
+        }
     }
 
     /**
