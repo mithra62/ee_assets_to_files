@@ -154,6 +154,45 @@ class Reporter
         ];
     }
 
+    /**
+     * Actions the operator still has to take after a live run, because the
+     * migration deliberately skipped per-save work to get through the batch.
+     *
+     * @return string[]
+     */
+    public function followUps(RunResult $result): array
+    {
+        if ($result->dryRun) {
+            return [];
+        }
+
+        $lines = [];
+
+        foreach ($result->suspendedExtensions as $class) {
+            switch ($class) {
+                case 'Speedy_ext':
+                    $lines[] = 'Speedy did not break its cache per entry. Clear it once:'
+                        . ' php system/ee/eecli.php speedy:clear';
+                    break;
+                case 'Pro_search_ext':
+                    $lines[] = 'Pro Search did not reindex per entry. Rebuild the affected collections'
+                        . ' (CP: Pro Search > Collections) so search results reflect the new values.';
+                    break;
+                default:
+                    $lines[] = "{$class} was suspended during entry writes; run whatever it normally"
+                        . ' does on save, once, now.';
+                    break;
+            }
+        }
+
+        if ($result->versioningSuppressed) {
+            $lines[] = 'Entry revisions were not written for migrated entries. This is deliberate:'
+                . ' a migration save would otherwise evict real editor revisions. Nothing to do.';
+        }
+
+        return $lines;
+    }
+
     private function wouldConvert(RunResult $result): int
     {
         $count = 0;

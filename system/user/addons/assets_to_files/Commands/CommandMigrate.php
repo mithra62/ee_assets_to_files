@@ -5,6 +5,7 @@ namespace Mithra62\AssetsToFiles\Commands;
 use ExpressionEngine\Cli\Cli;
 use Mithra62\AssetsToFiles\Service\AssetsResolver;
 use Mithra62\AssetsToFiles\Service\CollisionDetector;
+use Mithra62\AssetsToFiles\Service\EntryVersioningSuppressor;
 use Mithra62\AssetsToFiles\Service\ExtensionSuspender;
 use Mithra62\AssetsToFiles\Service\FieldDiscoveryService;
 use Mithra62\AssetsToFiles\Service\FieldSettingsTranslator;
@@ -93,6 +94,15 @@ class CommandMigrate extends Cli
             $this->write($line);
         }
 
+        $followUps = $reporter->followUps($result);
+        if (!empty($followUps)) {
+            $this->write('');
+            $this->info('Follow-up');
+            foreach ($followUps as $line) {
+                $this->write($line);
+            }
+        }
+
         if ($result->hasFailures()) {
             $this->fail('Completed with errors; see the report above.');
         }
@@ -168,6 +178,7 @@ class CommandMigrate extends Cli
             new CollisionDetector(),
             new FilesystemAuditor(),
             new ExtensionSuspender(),
+            new EntryVersioningSuppressor(),
             $options,
             function (string $message, bool $newline = true) {
                 if ($newline) {
