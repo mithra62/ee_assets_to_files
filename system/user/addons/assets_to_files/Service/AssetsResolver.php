@@ -133,12 +133,12 @@ class AssetsResolver
         }
 
         if (!empty($duplicateEntries)) {
-            $sample = array_slice(array_keys($duplicateEntries), 0, 10);
+            $sample = array_slice(array_keys($duplicateEntries), 0, 100);
             $plan->addIssue(Issue::info(
                 Issue::DUPLICATE_SELECTION,
                 "Field {$plan->fieldId}: " . count($duplicateEntries)
                     . ' entries select the same asset more than once; duplicates collapsed (entries: '
-                    . implode(', ', $sample) . (count($duplicateEntries) > 10 ? ', ...' : '') . ').',
+                    . implode(', ', $sample) . (count($duplicateEntries) > 100 ? ', ...' : '') . ').',
                 ['field_id' => $plan->fieldId, 'entries' => array_keys($duplicateEntries)]
             ));
         }
