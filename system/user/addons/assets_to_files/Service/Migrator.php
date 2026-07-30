@@ -71,6 +71,9 @@ class Migrator
     /** @var bool Whether revision writing was suppressed for any batch */
     private $versioningSuppressed = false;
 
+    /** @var int|null Entry writes still allowed this run; null = unlimited */
+    private $writeBudget;
+
     public function __construct(
         FieldDiscoveryService $discovery,
         AssetsResolver $assets,
@@ -101,6 +104,7 @@ class Migrator
 
     public function run(): RunResult
     {
+        $this->writeBudget = $this->options->maxEntries;
         $result = new RunResult($this->options->dryRun);
 
         $discovered = $this->discovery->discover($this->options->fieldFilter);
@@ -122,10 +126,26 @@ class Migrator
                 continue;
             }
 
-            if ($plan->status === FieldPlan::STATUS_PENDING) {
-                $this->say("Migrating field {$plan->fieldId} ({$plan->fieldName})...");
-                $this->executeField($plan);
+            if ($plan->status !== FieldPlan::STATUS_PENDING) {
+                continue;
             }
+
+            // Out of budget: leave this field completely untouched rather than
+            // flipping a definition we cannot finish writing.
+            if ($this->writeBudget !== null && $this->writeBudget <= 0) {
+                $plan->deferredCount = count($plan->writeSet);
+                $plan->status = FieldPlan::STATUS_PARTIAL;
+                $plan->addIssue(Issue::warning(
+                    Issue::ENTRIES_DEFERRED,
+                    "Field {$plan->fieldId} ({$plan->fieldName}): not started; the --max-entries budget for this run "
+                        . "was already spent. {$plan->deferredCount} entries remain. Run the command again to continue.",
+                    ['field_id' => $plan->fieldId, 'deferred' => $plan->deferredCount]
+                ));
+                continue;
+            }
+
+            $this->say("Migrating field {$plan->fieldId} ({$plan->fieldName})...");
+            $this->executeField($plan);
         }
 
         // Per-save work this run deliberately skipped, so the caller can
@@ -142,7 +162,13 @@ class Migrator
 
     private function planField(FieldPlan $plan): void
     {
-        $plan->translatedSettings = $this->translator->translate($plan, $this->directories);
+        // A resumed field was already flipped, so its stored settings are the
+        // translated native ones. Re-translating from (now absent) Assets
+        // settings would only produce defaults to overwrite them with.
+        if (!$plan->resuming) {
+            $plan->translatedSettings = $this->translator->translate($plan, $this->directories);
+        }
+
         $plan->entries = $this->assets->resolveSelectionsForField($plan);
 
         $this->pruneDeadEntries($plan);
@@ -552,9 +578,15 @@ class Migrator
         try {
             $this->registerMissingFiles($plan);
             $this->copyMetadata($plan);
-            $this->flipFieldDefinition($plan);
+
+            if (!$plan->resuming) {
+                $this->flipFieldDefinition($plan);
+            }
+
             $this->writeEntryValues($plan);
-            $plan->status = FieldPlan::STATUS_CONVERTED;
+            $plan->status = $plan->deferredCount > 0
+                ? FieldPlan::STATUS_PARTIAL
+                : FieldPlan::STATUS_CONVERTED;
         } catch (StaleFieldDefinitionException $e) {
             // No entries were written; the definition flip stands, so a
             // re-run of just this field picks up where this left off.
@@ -696,9 +728,20 @@ class Migrator
 
         $startedAt = microtime(true);
         $written = 0;
+        $budgetSpent = false;
 
         try {
             foreach (array_chunk($plan->writeSet, $this->options->batchSize, true) as $chunk) {
+                if ($this->writeBudget !== null && $this->writeBudget <= 0) {
+                    $budgetSpent = true;
+                    break;
+                }
+
+                // Never overshoot the budget: trim the last chunk to fit.
+                if ($this->writeBudget !== null && count($chunk) > $this->writeBudget) {
+                    $chunk = array_slice($chunk, 0, $this->writeBudget, true);
+                }
+
                 $entries = ee('Model')->get('ChannelEntry')
                     ->filter('entry_id', 'IN', array_keys($chunk))
                     ->all();
@@ -734,6 +777,10 @@ class Migrator
                             $entry->save();
                             $plan->convertedCount++;
                             $written++;
+
+                            if ($this->writeBudget !== null) {
+                                $this->writeBudget--;
+                            }
                         } catch (\Throwable $e) {
                             $plan->skippedEntries[$entryId] = Issue::ENTRY_WRITE_FAILED;
                             $plan->addIssue(Issue::error(
@@ -756,6 +803,17 @@ class Migrator
         } finally {
             ee()->config->set_item('ignore_entry_stats', $previousIgnoreStats === false ? 'n' : $previousIgnoreStats);
             $this->extensionSuspender->restore($suspended);
+        }
+
+        if ($budgetSpent) {
+            $plan->deferredCount = max(0, count($plan->writeSet) - $written);
+            $plan->addIssue(Issue::warning(
+                Issue::ENTRIES_DEFERRED,
+                "Field {$plan->fieldId} ({$plan->fieldName}): stopped after {$written} entries to stay within "
+                    . "--max-entries. {$plan->deferredCount} entries remain. Run the command again to continue; "
+                    . 'the field definition is already converted, so the next run resumes only the unwritten entries.',
+                ['field_id' => $plan->fieldId, 'written' => $written, 'deferred' => $plan->deferredCount]
+            ));
         }
 
         $this->reportWriteRate($plan, $written, microtime(true) - $startedAt);

@@ -11,6 +11,7 @@ class FieldPlan
 {
     const STATUS_PENDING = 'pending';
     const STATUS_CONVERTED = 'converted';
+    const STATUS_PARTIAL = 'partial';
     const STATUS_SKIPPED_ALREADY_FILE = 'skipped_already_file';
     const STATUS_UNSUPPORTED = 'unsupported';
     const STATUS_ERROR = 'error';
@@ -42,6 +43,20 @@ class FieldPlan
 
     /** @var string */
     public $status = self::STATUS_PENDING;
+
+    /**
+     * Already 'file' in the database when this run started, but still holding
+     * unmigrated entries — an earlier run flipped the definition and then
+     * stopped (crash, or a --max-entries budget) partway through its writes.
+     * The definition and its settings must be left alone; only the remaining
+     * entry values are written.
+     *
+     * @var bool
+     */
+    public $resuming = false;
+
+    /** @var int Entries left unwritten because the --max-entries budget ran out */
+    public $deferredCount = 0;
 
     /** @var array<int, SelectionResolution[]> entry_id => resolutions (post-dedupe) */
     public $entries = [];

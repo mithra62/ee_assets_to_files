@@ -70,7 +70,11 @@ class Reporter
             $this->statusLabel($plan)
         );
 
-        if ($plan->status === FieldPlan::STATUS_CONVERTED || $plan->status === FieldPlan::STATUS_DRY_RUN) {
+        if (
+            $plan->status === FieldPlan::STATUS_CONVERTED
+            || $plan->status === FieldPlan::STATUS_PARTIAL
+            || $plan->status === FieldPlan::STATUS_DRY_RUN
+        ) {
             $verb = $plan->status === FieldPlan::STATUS_DRY_RUN ? 'would migrate' : 'migrated';
             $lines[] = sprintf(
                 '  %s %d entries; %d skipped; %d native files registered; metadata copied to %d files',
@@ -114,6 +118,7 @@ class Reporter
         $warnings = 0;
         $registered = 0;
         $metadata = 0;
+        $deferred = 0;
 
         foreach ($result->plans as $plan) {
             $warnings += count($plan->issuesBySeverity(Issue::SEVERITY_WARNING));
@@ -121,8 +126,12 @@ class Reporter
             $registered += $plan->registeredCount;
             $metadata += $plan->metadataCopiedCount;
 
+            $deferred += $plan->deferredCount;
+
             if ($plan->status === FieldPlan::STATUS_CONVERTED) {
                 $converted++;
+                $entriesWritten += $plan->convertedCount;
+            } elseif ($plan->status === FieldPlan::STATUS_PARTIAL) {
                 $entriesWritten += $plan->convertedCount;
             } elseif ($plan->status === FieldPlan::STATUS_UNSUPPORTED) {
                 $unsupported++;
@@ -140,6 +149,21 @@ class Reporter
         }
 
         $label = $result->dryRun ? 'Would convert' : 'Converted';
+
+        if ($deferred > 0) {
+            return [
+                sprintf('%s:            %d field(s), %d entries', $label, $converted, $entriesWritten),
+                sprintf('Deferred:             %d entries — RUN THE COMMAND AGAIN to continue', $deferred),
+                sprintf('Skipped:              %d entries', $skipped),
+                sprintf('Warnings:             %d', $warnings),
+                sprintf('Missing Files:        %d entries', $missing),
+                sprintf('Collisions:           %d entries', $collisions),
+                sprintf('Unsupported Fields:   %d', $unsupported),
+                sprintf('Errors:               %d', $errors),
+                sprintf('Files Registered:     %d', $registered),
+                sprintf('Metadata Copied:      %d files', $metadata),
+            ];
+        }
 
         return [
             sprintf('%s:            %d field(s), %d entries', $label, $result->dryRun ? $this->wouldConvert($result) : $converted, $result->dryRun ? $this->wouldWrite($result) : $entriesWritten),
@@ -222,6 +246,8 @@ class Reporter
         switch ($plan->status) {
             case FieldPlan::STATUS_CONVERTED:
                 return 'converted';
+            case FieldPlan::STATUS_PARTIAL:
+                return 'partial (' . $plan->deferredCount . ' left)';
             case FieldPlan::STATUS_SKIPPED_ALREADY_FILE:
                 return 'already migrated';
             case FieldPlan::STATUS_UNSUPPORTED:

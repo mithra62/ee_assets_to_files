@@ -54,6 +54,7 @@ php system/ee/eecli.php assets-to-files:migrate [options]
 | `--audit` | Adds filesystem-heavy checks: per-file existence/readability, rename predictions, clean-name collisions. |
 | `--field=12,18` / `-f` | Migrate only these fields (numeric IDs or short names). Default: every Assets field. |
 | `--multi-file=strict\|skip` | Entries holding **multiple** assets: `strict` (default) marks the whole field unsupported; `skip` migrates the field and leaves those entries untouched, listed for manual cleanup. |
+| `--max-entries=3000` | Write at most this many entries (all fields combined), then stop and report what remains. Required on hosts with a low `memory_limit` — see [Memory](#memory). |
 | `--yes`, `-y` | Skip the backup confirmation prompt. |
 
 ### Recommended workflow
@@ -71,6 +72,39 @@ php system/ee/eecli.php assets-to-files:migrate --field=26 --dry-run
 # 4. Migrate the rest
 php system/ee/eecli.php assets-to-files:migrate
 ```
+
+## Memory
+
+`ChannelEntry::save()` retains roughly **50 KB per call** that PHP's garbage
+collector cannot reclaim — this is EE core behaviour, not something the
+add-on can free. Peak memory therefore grows linearly with the number of
+entries *written*, and a large field will exhaust `memory_limit` partway
+through. Measured: about 590 MB to write one 11,000-entry field in a single
+pass, so a 512 MB host dies around entry 9,300.
+
+Two mitigations, use both:
+
+```bash
+# Raise the limit as far as the host allows
+php -d memory_limit=1024M system/ee/eecli.php assets-to-files:migrate ...
+
+# And cap writes per run, re-running until nothing is deferred
+php system/ee/eecli.php assets-to-files:migrate --max-entries=3000 --yes
+```
+
+`--max-entries=3000` peaked at ~212 MB per run in testing, and peak does
+**not** grow across runs — memory becomes a function of the cap rather than
+of the dataset. Repeat the command until the summary stops reporting
+`Deferred`. A shell loop works, since each run is safe on its own:
+
+```bash
+while php system/ee/eecli.php assets-to-files:migrate --max-entries=3000 --yes | tee /dev/stderr | grep -q '^Deferred:'; do :; done
+```
+
+Also set `$config['debug'] = '0'` before migrating. With debug on, EE logs
+every query — SQL text plus a `debug_backtrace()` location — for the life of
+the process. That costs both memory and a lot of time across the hundreds of
+thousands of queries a large migration issues.
 
 ### Speeding up large migrations
 
@@ -136,8 +170,17 @@ Re-running is always safe:
 
 - Fields already converted report "already migrated".
 - Entries already holding a `{file:ID:url}` value are skipped.
-- A killed run (timeout, ctrl-C) resumes by simply running the command
-  again. There are no state files or tracker tables.
+- A killed run (timeout, ctrl-C, fatal error) resumes by simply running the
+  command again. There are no state files or tracker tables.
+
+Resuming works because a field is judged by its **data**, not its type. A
+field that is already `file` but still has entries holding Assets values —
+because an earlier run flipped the definition and then stopped partway,
+whether from a crash or a `--max-entries` budget — is reported as
+`FIELD_RESUMED` and its remaining entries are written. Its definition and
+settings are left exactly as they are; only the unwritten entry values
+change. A field with nothing left to do reports "already migrated" and is
+not touched.
 
 ## Caveats you should know
 
