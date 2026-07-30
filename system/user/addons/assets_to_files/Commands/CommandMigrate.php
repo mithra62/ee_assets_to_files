@@ -46,6 +46,7 @@ class CommandMigrate extends Cli
         'dry-run,d' => 'Validate and report only; nothing is written',
         'audit' => 'Filesystem-heavy checks: file existence, readability, rename predictions, collisions',
         'multi-file:' => 'Entries holding multiple assets: "strict" marks the field unsupported (default), "skip" migrates the field and leaves those entries for manual cleanup',
+        'max-entries:' => 'Stop after writing this many entries (all fields combined) and report what remains. Use on low memory_limit hosts: peak memory grows with entries written, so re-run until nothing is deferred',
         'yes,y' => 'Skip the database-backup confirmation prompt',
     ];
 
@@ -107,7 +108,14 @@ class CommandMigrate extends Cli
             $this->fail('Completed with errors; see the report above.');
         }
 
-        $this->info($options->dryRun ? 'Dry run complete. No changes were made.' : 'Migration complete.');
+        $bytes = memory_get_usage();
+        if ($bytes >= 1048576) {
+            $bytes = number_format($bytes / 1048576, 2) . ' MB';
+        } elseif ($bytes >= 1024) {
+            $bytes =  number_format($bytes / 1024, 2) . ' KB';
+        }
+
+        $this->info($options->dryRun ? 'Dry run complete. No changes were made. Memory usage: ' . $bytes : 'Migration complete. Memory usage: ' . $bytes);
     }
 
     private function guardEnvironment(): void
@@ -156,11 +164,21 @@ class CommandMigrate extends Cli
             $this->fail("--multi-file must be 'strict' or 'skip' (got '{$multiFile}').");
         }
 
+        $maxEntries = null;
+        $maxOption = $this->option('--max-entries');
+        if ($maxOption !== null && $maxOption !== '') {
+            if (!ctype_digit((string) $maxOption) || (int) $maxOption < 1) {
+                $this->fail("--max-entries must be a positive integer (got '{$maxOption}').");
+            }
+            $maxEntries = (int) $maxOption;
+        }
+
         return new MigratorOptions(
             (bool) $this->option('--dry-run', false),
             (bool) $this->option('--audit', false),
             $multiFile,
-            $fieldFilter
+            $fieldFilter,
+            $maxEntries
         );
     }
 

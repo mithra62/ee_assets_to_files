@@ -47,10 +47,13 @@ class FieldDiscoveryService
         $selected = [];
 
         if ($fieldFilter === null) {
+            // Every candidate is considered, not just 'assets' ones: a field an
+            // earlier run flipped but did not finish writing is now 'file' and
+            // would otherwise be invisible to a no-filter run. buildPlan()
+            // decides which of those are resumable; the rest are dropped below
+            // so the site's pre-existing File fields stay out of the report.
             foreach ($rows as $row) {
-                if ($row['field_type'] === 'assets') {
-                    $selected[(int) $row['field_id']] = $row;
-                }
+                $selected[(int) $row['field_id']] = $row;
             }
         } else {
             foreach ($fieldFilter as $token) {
@@ -76,7 +79,16 @@ class FieldDiscoveryService
 
         $plans = [];
         foreach ($selected as $row) {
-            $plans[] = $this->buildPlan($row);
+            $plan = $this->buildPlan($row);
+
+            // Only when the caller named no fields: a File field with nothing
+            // left to migrate is simply not in scope, so don't report it.
+            // An explicit --field=X still says "already migrated".
+            if ($fieldFilter === null && $plan->status === FieldPlan::STATUS_SKIPPED_ALREADY_FILE) {
+                continue;
+            }
+
+            $plans[] = $plan;
         }
 
         return ['plans' => $plans, 'errors' => $errors];
@@ -108,12 +120,36 @@ class FieldDiscoveryService
         );
 
         if ($plan->fieldType === 'file') {
-            $plan->status = FieldPlan::STATUS_SKIPPED_ALREADY_FILE;
-            $plan->addIssue(Issue::info(
-                Issue::FIELD_ALREADY_FILE,
-                "Field {$plan->fieldId} ({$plan->fieldName}) is already a native File field.",
-                ['field_id' => $plan->fieldId]
+            // A 'file' field is normally just done. But an earlier run may have
+            // flipped the definition and then stopped before finishing its
+            // writes — a crash, or a --max-entries budget. Those entries still
+            // hold Assets values and nothing else will ever pick them up, so
+            // treat the field as resumable rather than reporting it complete.
+            $unmigrated = $this->countUnmigratedEntries($plan);
+
+            if ($unmigrated === 0) {
+                $plan->status = FieldPlan::STATUS_SKIPPED_ALREADY_FILE;
+                $plan->addIssue(Issue::info(
+                    Issue::FIELD_ALREADY_FILE,
+                    "Field {$plan->fieldId} ({$plan->fieldName}) is already a native File field.",
+                    ['field_id' => $plan->fieldId]
+                ));
+
+                return $plan;
+            }
+
+            $plan->resuming = true;
+            $plan->addIssue(Issue::warning(
+                Issue::FIELD_RESUMED,
+                "Field {$plan->fieldId} ({$plan->fieldName}) is already a native File field but {$unmigrated} "
+                    . 'entries still hold unmigrated Assets values; resuming those entries. '
+                    . 'The field definition and its settings are left untouched.',
+                ['field_id' => $plan->fieldId, 'entries' => $unmigrated]
             ));
+
+            // Settings were replaced by the flip, so there is nothing left to
+            // translate — and nothing should be written back.
+            $this->profileSelections($plan);
 
             return $plan;
         }
@@ -122,6 +158,39 @@ class FieldDiscoveryService
         $this->profileSelections($plan);
 
         return $plan;
+    }
+
+    /**
+     * Entries with a standalone Assets selection whose stored column value is
+     * not yet a native {file:ID:url} reference.
+     *
+     * Counted directly rather than inferred from the field type, so a field
+     * that genuinely finished still reports as finished.
+     */
+    private function countUnmigratedEntries(FieldPlan $plan): int
+    {
+        $selections = ee()->db->dbprefix('assets_selections');
+        $column = 'field_id_' . $plan->fieldId;
+        $table = $plan->legacyFieldData
+            ? ee()->db->dbprefix('channel_data')
+            : ee()->db->dbprefix('channel_data_field_' . $plan->fieldId);
+
+        if (!ee()->db->table_exists($plan->legacyFieldData ? 'channel_data' : 'channel_data_field_' . $plan->fieldId)) {
+            return 0;
+        }
+
+        $scope = self::STANDALONE_SCOPE;
+
+        $count = ee()->db->query(
+            "SELECT COUNT(DISTINCT s.entry_id) AS n
+             FROM {$selections} s
+             INNER JOIN {$table} d ON d.entry_id = s.entry_id
+             WHERE s.field_id = ? AND {$scope}
+               AND (d.{$column} IS NULL OR d.{$column} = '' OR d.{$column} NOT LIKE '{file:%:url}')",
+            [$plan->fieldId]
+        )->row('n');
+
+        return (int) $count;
     }
 
     private function decodeSettings(FieldPlan $plan, string $raw): array
